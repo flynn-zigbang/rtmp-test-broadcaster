@@ -6,3 +6,4 @@ config
 videos/*
 !videos/sample.mp4
 .DS_Store
+last_url

@@ -409,6 +409,44 @@ is_running() {  # is_running <name>
   [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
 }
 
+LAST_URL_FILE="$RTB_HOME/last_url"
+
+prompt_url() {  # RTMP URL을 터미널에서 입력받음 (curl | bash 로 실행돼도 /dev/tty 사용)
+  local last="" input
+  if ! { : </dev/tty; } 2>/dev/null; then
+    die "RTMP URL을 입력받을 터미널이 없습니다. 예) rtmpcast start rtmp://서버주소/live/스트림키"
+  fi
+  [ -f "$LAST_URL_FILE" ] && last="$(head -n 1 "$LAST_URL_FILE" 2>/dev/null)"
+  echo >/dev/tty
+  echo "${C_B}송출할 RTMP 주소를 입력하세요.${C_0}  (예: rtmp://서버주소/live/스트림키, 취소: Ctrl+C)" >/dev/tty
+  while :; do
+    if [ -n "$last" ]; then
+      printf '%s' "RTMP URL [엔터: 이전 주소 $(mask_url "$last")]: " >/dev/tty
+    else
+      printf '%s' "RTMP URL: " >/dev/tty
+    fi
+    IFS= read -r input </dev/tty || die "입력이 취소되었습니다."
+    input="$(printf '%s' "$input" | tr -d '[:space:]')"
+    [ -z "$input" ] && [ -n "$last" ] && input="$last"
+    case "$input" in
+      rtmp://?*|rtmps://?*) OPT_URL="$input"; break ;;
+      "") warn "주소를 입력해 주세요." ;;
+      *) warn "rtmp:// 또는 rtmps:// 로 시작해야 합니다: $input" ;;
+    esac
+  done
+  if [ "$OPT_BG" != 1 ]; then
+    printf '%s' "백그라운드로 실행할까요? (터미널을 닫아도 송출 유지) [y/N]: " >/dev/tty
+    IFS= read -r input </dev/tty || input=""
+    case "$input" in y|Y|yes|YES) OPT_BG=1 ;; esac
+  fi
+  echo >/dev/tty
+}
+
+remember_url() {  # 다음 실행 때 엔터로 재사용할 수 있게 마지막 주소 저장 (본인만 읽기 가능)
+  mkdir -p "$RTB_HOME"
+  ( umask 077; printf '%s\n' "$OPT_URL" > "$LAST_URL_FILE" )
+}
+
 cmd_start() {
   OPT_URL=""; OPT_BG=0; OPT_NAME="default"; OPT_VIDEO=""; OPT_LOOP=1; OPT_RETRY=1
   OPT_COPY=0; OPT_BITRATE="2500k"; OPT_SCALE=""; OPT_CLOCK=0
@@ -430,7 +468,8 @@ cmd_start() {
     shift
   done
 
-  [ -n "$OPT_URL" ] || die "RTMP URL을 입력하세요. 예) rtmpcast start rtmp://서버주소/live/스트림키"
+  [ -n "$OPT_URL" ] || prompt_url
+  remember_url
   case "$OPT_NAME" in *[!A-Za-z0-9_.-]*|"") die "이름(-n)은 영문/숫자/_.- 만 사용할 수 있습니다." ;; esac
 
   ensure_deps 1
@@ -730,7 +769,7 @@ usage() {
 ${C_B}rtmpcast v$VERSION${C_0} - ffmpeg 하나로 RTMP 테스트 방송 송출
 
 ${C_B}송출${C_0}
-  rtmpcast start <rtmp_url> [옵션]     송출 시작 (기본: 포그라운드, Ctrl+C로 종료)
+  rtmpcast start [rtmp_url] [옵션]     송출 시작 (URL 생략 시 입력 프롬프트, 기본: 포그라운드)
     -d, --bg               백그라운드로 실행
     -f, --file <영상>      이번 송출에만 사용할 영상 파일
     -n, --name <이름>      송출 이름 (여러 개 동시 송출 시 구분용, 기본: default)
@@ -758,6 +797,7 @@ ${C_B}기타${C_0}
   rtmpcast uninstall                   삭제
 
 ${C_B}예시${C_0}
+  rtmpcast start                                   # RTMP 주소를 물어봄
   rtmpcast start rtmp://localhost/live/test
   rtmpcast start rtmp://localhost/live/test -d
   rtmpcast start rtmp://localhost/live/test2 -d -n second -f ~/Movies/my.mp4

@@ -14,28 +14,46 @@
 
 ## 1. 바로 방송하기 (복사해서 실행)
 
-아래에서 `rtmp://서버주소/live/스트림키` 부분만 실제 RTMP 주소로 바꿔서 터미널에 붙여넣으세요.
-
-### 포그라운드 송출 (터미널에 상태 로그가 계속 출력, `Ctrl+C`로 종료)
+터미널에 아래 한 줄을 붙여넣으세요. 설치가 끝나면 **RTMP 주소를 물어보는 프롬프트**가 나오고, 입력하면 바로 송출됩니다.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/flynn-zigbang/rtmp-test-broadcaster/main/install.sh | bash -s -- "rtmp://서버주소/live/스트림키"
+curl -fsSL https://raw.githubusercontent.com/flynn-zigbang/rtmp-test-broadcaster/main/install.sh | bash
 ```
 
-### 백그라운드 송출 (터미널을 닫아도 계속 송출)
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/flynn-zigbang/rtmp-test-broadcaster/main/install.sh | bash -s -- "rtmp://서버주소/live/스트림키" -d
 ```
+✔ 설치 완료: /Users/me/.rtmp-test-broadcaster  (명령: rtmpcast)
+
+송출할 RTMP 주소를 입력하세요.  (예: rtmp://서버주소/live/스트림키, 취소: Ctrl+C)
+RTMP URL: rtmp://서버주소/live/스트림키
+백그라운드로 실행할까요? (터미널을 닫아도 송출 유지) [y/N]: y
+```
+
+- 백그라운드 질문에 **엔터(N)** 를 누르면 포그라운드로 송출되며 상태 로그가 계속 출력됩니다 (`Ctrl+C`로 종료).
+- **y** 를 누르면 백그라운드로 송출되며 터미널을 닫아도 계속됩니다.
 
 이 한 줄이 하는 일:
 
 1. `~/.rtmp-test-broadcaster/` 에 `rtmpcast` 스크립트와 샘플 영상 설치
 2. `rtmpcast` 명령을 `~/.local/bin` 에 등록 (PATH 자동 추가)
 3. `ffmpeg` 이 없으면 자동 설치 (macOS: Homebrew / Linux: apt·dnf·yum·apk·pacman·zypper / 실패 시 정적 빌드 다운로드)
-4. 입력한 RTMP 주소로 바로 송출 시작
+4. `rtmpcast start` 실행 → RTMP 주소 입력 → 송출 시작
 
-> 두 번째부터는 설치 없이 `rtmpcast start ...` 명령만 쓰면 됩니다. (설치 명령을 다시 실행해도 안전합니다)
+### 두 번째부터는 설치 없이
+
+```bash
+rtmpcast start
+```
+
+RTMP 주소를 다시 물어보며, **엔터만 누르면 이전에 입력한 주소**를 그대로 사용합니다.
+(마지막 주소는 `~/.rtmp-test-broadcaster/last_url` 에 본인만 읽을 수 있게 저장됩니다)
+
+프롬프트 없이 바로 실행하려면 주소를 직접 넘기면 됩니다.
+
+```bash
+rtmpcast start rtmp://서버주소/live/스트림키 -d
+```
+
+> 설치 명령을 다시 실행해도 안전합니다 (최신 스크립트로 갱신 후 `rtmpcast start` 실행).
 
 ### 송출 로그 예시
 
@@ -58,6 +76,7 @@ curl -fsSL https://raw.githubusercontent.com/flynn-zigbang/rtmp-test-broadcaster
 
 | 하고 싶은 것 | 명령어 |
 |---|---|
+| 송출 시작 (주소 입력 프롬프트) | `rtmpcast start` |
 | 송출 시작 (포그라운드) | `rtmpcast start rtmp://서버/live/키` |
 | 송출 시작 (백그라운드) | `rtmpcast start rtmp://서버/live/키 -d` |
 | 상태 보기 | `rtmpcast status` |
@@ -91,7 +110,7 @@ curl -fsSL https://raw.githubusercontent.com/flynn-zigbang/rtmp-test-broadcaster
 ### 백그라운드 송출 관리 예시
 
 ```bash
-rtmpcast start rtmp://서버주소/live/스트림키 -d
+rtmpcast start -d
 ```
 
 ```bash

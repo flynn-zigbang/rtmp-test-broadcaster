@@ -2,12 +2,8 @@
 # =============================================================================
 #  rtmpcast 설치 스크립트
 #
-#  설치만:
+#  설치 후 바로 송출 (RTMP 주소는 설치가 끝나면 프롬프트로 입력):
 #    curl -fsSL https://raw.githubusercontent.com/flynn-zigbang/rtmp-test-broadcaster/main/install.sh | bash
-#  설치 + 바로 송출:
-#    curl -fsSL https://raw.githubusercontent.com/flynn-zigbang/rtmp-test-broadcaster/main/install.sh | bash -s -- rtmp://서버/live/키
-#  설치 + 백그라운드 송출:
-#    curl -fsSL https://raw.githubusercontent.com/flynn-zigbang/rtmp-test-broadcaster/main/install.sh | bash -s -- rtmp://서버/live/키 -d
 # =============================================================================
 
 # 스크립트 전체를 함수로 감싸 다운로드가 끝난 뒤에만 실행되도록 합니다 (curl | bash 안전장치).
@@ -85,15 +81,15 @@ rtb_install_main() {
   echo "${G}✔ 설치 완료${Z}: $HOME_DIR  (명령: rtmpcast)"
   echo
 
-  # 5) RTMP URL이 주어졌으면 바로 송출 시작
-  if [ $# -gt 0 ]; then
-    set +e
+  # 5) 바로 송출 시작: rtmpcast start 실행 (RTMP 주소는 프롬프트로 입력받음)
+  #    인자를 넘기면 그대로 전달 (예: bash -s -- -d  또는  bash -s -- rtmp://.../키)
+  set +e
+  if [ $# -gt 0 ] || { : </dev/tty; } 2>/dev/null; then
     RTB_HOME="$HOME_DIR" exec "$HOME_DIR/rtmpcast" start "$@"
   else
-    echo "송출하려면:"
-    echo "  rtmpcast start rtmp://서버주소/live/스트림키        # 포그라운드 (Ctrl+C 종료)"
-    echo "  rtmpcast start rtmp://서버주소/live/스트림키 -d     # 백그라운드"
-    echo "  rtmpcast help                                        # 전체 명령"
+    echo "송출하려면 터미널에서 실행하세요:"
+    echo "  rtmpcast start          # RTMP 주소 입력 프롬프트"
+    echo "  rtmpcast help           # 전체 명령"
   fi
 }
 
