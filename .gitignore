@@ -1,0 +1,8 @@
+logs/
+run/
+bin/
+config
+*.part
+videos/*
+!videos/sample.mp4
+.DS_Store

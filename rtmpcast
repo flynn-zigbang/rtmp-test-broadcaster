@@ -1,0 +1,790 @@
+#!/usr/bin/env bash
+# =============================================================================
+#  rtmpcast - ffmpeg 하나로 RTMP 테스트 방송을 송출하는 CLI (OBS 불필요)
+#
+#  사용법:  rtmpcast start <rtmp_url> [옵션]      (rtmpcast help 참고)
+#  macOS 기본 bash(3.2)에서도 동작하도록 작성되었습니다.
+# =============================================================================
+
+VERSION="1.0.0"
+REPO="${RTB_REPO:-flynn-zigbang/rtmp-test-broadcaster}"
+BRANCH="${RTB_BRANCH:-main}"
+RAW_BASE="${RTB_RAW_BASE:-https://raw.githubusercontent.com/${REPO}/${BRANCH}}"
+SAMPLE_FALLBACK_URL="https://convertico.com/samples/download.php?format=mp4&file=sample-mp4-vertical-1080x1920-9x16.mp4"
+
+# ----------------------------------------------------------------------------
+# 경로 설정
+#   - RTB_HOME 환경변수가 있으면 그 경로 사용
+#   - git clone 한 폴더에서 직접 실행하면 그 폴더 사용
+#   - 그 외에는 ~/.rtmp-test-broadcaster
+# ----------------------------------------------------------------------------
+resolve_self() {
+  local src="$0" dir
+  while [ -L "$src" ]; do
+    dir="$(cd -P "$(dirname "$src")" && pwd)"
+    src="$(readlink "$src")"
+    case "$src" in /*) ;; *) src="$dir/$src" ;; esac
+  done
+  SELF_DIR="$(cd -P "$(dirname "$src")" && pwd)"
+  SELF="$SELF_DIR/$(basename "$src")"
+}
+resolve_self
+
+if [ -z "$RTB_HOME" ]; then
+  if [ -d "$SELF_DIR/videos" ]; then
+    RTB_HOME="$SELF_DIR"
+  else
+    RTB_HOME="$HOME/.rtmp-test-broadcaster"
+  fi
+fi
+RUN_DIR="$RTB_HOME/run"
+LOG_DIR="$RTB_HOME/logs"
+VIDEO_DIR="$RTB_HOME/videos"
+CONFIG_FILE="$RTB_HOME/config"
+LOCAL_BIN_DIR="$RTB_HOME/bin"   # 패키지 매니저 실패 시 정적 ffmpeg 설치 위치
+
+# ----------------------------------------------------------------------------
+# 출력 도우미
+# ----------------------------------------------------------------------------
+if [ -t 1 ]; then
+  C_RED=$'\033[31m'; C_GRN=$'\033[32m'; C_YEL=$'\033[33m'; C_BLU=$'\033[36m'; C_DIM=$'\033[2m'; C_B=$'\033[1m'; C_0=$'\033[0m'
+else
+  C_RED=""; C_GRN=""; C_YEL=""; C_BLU=""; C_DIM=""; C_B=""; C_0=""
+fi
+info()  { printf '%s\n' "${C_BLU}▸${C_0} $*"; }
+ok()    { printf '%s\n' "${C_GRN}✔${C_0} $*"; }
+warn()  { printf '%s\n' "${C_YEL}!${C_0} $*" >&2; }
+die()   { printf '%s\n' "${C_RED}✖ $*${C_0}" >&2; exit 1; }
+ts()    { date '+%Y-%m-%d %H:%M:%S'; }
+
+# 송출 로그: 포그라운드에서는 화면 + 로그파일, 백그라운드에서는 stdout 자체가 로그파일
+LOG_FILE=""
+LOG_TEE=0
+log() {
+  local line
+  line="[$(ts)] $*"
+  printf '%s\n' "$line"
+  if [ "$LOG_TEE" = 1 ] && [ -n "$LOG_FILE" ]; then printf '%s\n' "$line" >> "$LOG_FILE"; fi
+}
+
+fmt_duration() {  # 초 -> HH:MM:SS
+  local s=$1
+  printf '%02d:%02d:%02d' $((s / 3600)) $((s % 3600 / 60)) $((s % 60))
+}
+
+mask_url() {  # 스트림 키 일부를 가려서 표시
+  local url="$1" base key
+  base="${url%/*}"
+  key="${url##*/}"
+  if [ "$base" = "$url" ] || [ -z "$key" ]; then printf '%s' "$url"; return; fi
+  if [ ${#key} -le 4 ]; then
+    printf '%s/****' "$base"
+  else
+    printf '%s/%s****' "$base" "$(printf '%s' "$key" | cut -c1-4)"
+  fi
+}
+
+meta_get() {  # meta_get <file> <key>
+  [ -f "$1" ] || return 0
+  sed -n "s/^$2=//p" "$1" | head -n 1
+}
+
+# ----------------------------------------------------------------------------
+# 의존성 (ffmpeg, curl) 확인 및 자동 설치
+# ----------------------------------------------------------------------------
+find_ffmpeg() {
+  FFMPEG=""
+  if [ -x "$LOCAL_BIN_DIR/ffmpeg" ]; then
+    FFMPEG="$LOCAL_BIN_DIR/ffmpeg"
+  elif command -v ffmpeg >/dev/null 2>&1; then
+    FFMPEG="$(command -v ffmpeg)"
+  fi
+  [ -n "$FFMPEG" ]
+}
+
+os_name() {
+  case "$(uname -s)" in
+    Darwin) echo mac ;;
+    Linux) echo linux ;;
+    MINGW*|MSYS*|CYGWIN*) echo windows ;;
+    *) echo unknown ;;
+  esac
+}
+
+run_root() {  # root 권한으로 실행 (필요 시 sudo)
+  if [ "$(id -u 2>/dev/null)" = "0" ]; then
+    "$@"
+  elif command -v sudo >/dev/null 2>&1; then
+    sudo "$@"
+  else
+    return 1
+  fi
+}
+
+pkg_install() {  # pkg_install <패키지명>
+  local pkg="$1"
+  case "$(os_name)" in
+    mac)
+      if command -v brew >/dev/null 2>&1; then
+        info "Homebrew로 $pkg 설치 중... (몇 분 걸릴 수 있습니다)"
+        brew install "$pkg" && return 0
+      fi
+      return 1 ;;
+    linux)
+      if command -v apt-get >/dev/null 2>&1; then
+        info "apt로 $pkg 설치 중... (sudo 비밀번호를 물어볼 수 있습니다)"
+        run_root env DEBIAN_FRONTEND=noninteractive apt-get update -y </dev/null >/dev/null &&
+          run_root env DEBIAN_FRONTEND=noninteractive apt-get install -y "$pkg" </dev/null && return 0
+      elif command -v dnf >/dev/null 2>&1; then
+        info "dnf로 $pkg 설치 중..."
+        run_root dnf install -y "$pkg" </dev/null && return 0
+        [ "$pkg" = ffmpeg ] && run_root dnf install -y ffmpeg-free </dev/null && return 0
+      elif command -v yum >/dev/null 2>&1; then
+        info "yum으로 $pkg 설치 중..."
+        run_root yum install -y "$pkg" </dev/null && return 0
+      elif command -v apk >/dev/null 2>&1; then
+        info "apk로 $pkg 설치 중..."
+        run_root apk add --no-cache "$pkg" </dev/null && return 0
+      elif command -v pacman >/dev/null 2>&1; then
+        info "pacman으로 $pkg 설치 중..."
+        run_root pacman -Sy --noconfirm "$pkg" </dev/null && return 0
+      elif command -v zypper >/dev/null 2>&1; then
+        info "zypper로 $pkg 설치 중..."
+        run_root zypper --non-interactive install "$pkg" </dev/null && return 0
+      fi
+      return 1 ;;
+    windows)
+      if [ "$pkg" = ffmpeg ] && command -v winget >/dev/null 2>&1; then
+        info "winget으로 ffmpeg 설치 중..."
+        winget install --id Gyan.FFmpeg -e --accept-source-agreements --accept-package-agreements && return 0
+      fi
+      return 1 ;;
+  esac
+  return 1
+}
+
+install_static_ffmpeg() {  # 패키지 매니저가 없거나 실패했을 때: 정적 빌드를 RTB_HOME/bin 에 설치 (sudo 불필요)
+  local os arch url tmp
+  os="$(os_name)"; arch="$(uname -m)"
+  tmp="$(mktemp -d 2>/dev/null || mktemp -d -t rtb)"
+  mkdir -p "$LOCAL_BIN_DIR"
+  case "$os" in
+    linux)
+      case "$arch" in
+        x86_64|amd64) url="https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz" ;;
+        aarch64|arm64) url="https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-arm64-static.tar.xz" ;;
+        *) rm -rf "$tmp"; return 1 ;;
+      esac
+      info "정적 ffmpeg 빌드 다운로드 중... ($url)"
+      curl -fL --progress-bar -o "$tmp/ff.tar.xz" "$url" &&
+        tar -xJf "$tmp/ff.tar.xz" -C "$tmp" &&
+        cp "$tmp"/ffmpeg-*-static/ffmpeg "$LOCAL_BIN_DIR/ffmpeg" &&
+        cp "$tmp"/ffmpeg-*-static/ffprobe "$LOCAL_BIN_DIR/ffprobe" 2>/dev/null
+      ;;
+    mac)
+      case "$arch" in
+        arm64) url="https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip" ;;
+        *)     url="https://ffmpeg.martin-riedl.de/redirect/latest/macos/amd64/release/ffmpeg.zip" ;;
+      esac
+      info "정적 ffmpeg 빌드 다운로드 중... ($url)"
+      curl -fL --progress-bar -o "$tmp/ff.zip" "$url" &&
+        unzip -o -q "$tmp/ff.zip" -d "$tmp" &&
+        cp "$tmp/ffmpeg" "$LOCAL_BIN_DIR/ffmpeg"
+      ;;
+    *) rm -rf "$tmp"; return 1 ;;
+  esac
+  local rc=$?
+  rm -rf "$tmp"
+  [ $rc -eq 0 ] || return 1
+  chmod +x "$LOCAL_BIN_DIR"/ff* 2>/dev/null
+  "$LOCAL_BIN_DIR/ffmpeg" -hide_banner -version >/dev/null 2>&1
+}
+
+ensure_deps() {
+  local quiet="$1"
+  if ! command -v curl >/dev/null 2>&1; then
+    warn "curl이 없습니다. 설치를 시도합니다."
+    pkg_install curl || warn "curl 자동 설치 실패 (영상 URL 다운로드/업데이트에만 필요)"
+  fi
+  if find_ffmpeg; then
+    [ "$quiet" = 1 ] || ok "ffmpeg 확인: $FFMPEG"
+    return 0
+  fi
+  warn "ffmpeg이 설치되어 있지 않습니다. 자동 설치를 시작합니다."
+  if pkg_install ffmpeg && find_ffmpeg; then
+    ok "ffmpeg 설치 완료: $FFMPEG"
+    return 0
+  fi
+  warn "패키지 매니저로 설치하지 못했습니다. 정적 빌드로 설치를 시도합니다."
+  if install_static_ffmpeg && find_ffmpeg; then
+    ok "ffmpeg 설치 완료: $FFMPEG"
+    return 0
+  fi
+  case "$(os_name)" in
+    mac) die "ffmpeg 자동 설치 실패. 'brew install ffmpeg' 후 다시 실행하세요. (Homebrew: https://brew.sh)" ;;
+    windows) die "ffmpeg 자동 설치 실패. 'winget install Gyan.FFmpeg' 후 새 터미널에서 다시 실행하세요. (WSL 사용 권장)" ;;
+    *) die "ffmpeg 자동 설치 실패. 패키지 매니저로 ffmpeg을 설치한 뒤 다시 실행하세요." ;;
+  esac
+}
+
+has_encoder() { "$FFMPEG" -hide_banner -encoders 2>/dev/null | grep -q " $1 "; }
+has_filter()  { "$FFMPEG" -hide_banner -filters 2>/dev/null | grep -q " $1 "; }
+
+# ----------------------------------------------------------------------------
+# 영상 설정
+# ----------------------------------------------------------------------------
+default_video() {
+  local v
+  v="$(meta_get "$CONFIG_FILE" VIDEO)"
+  if [ -n "$v" ] && [ -f "$v" ]; then printf '%s' "$v"; return; fi
+  printf '%s' "$VIDEO_DIR/sample.mp4"
+}
+
+ensure_sample_video() {
+  [ -f "$VIDEO_DIR/sample.mp4" ] && return 0
+  mkdir -p "$VIDEO_DIR"
+  info "샘플 영상 다운로드 중..."
+  curl -fsSL -o "$VIDEO_DIR/sample.mp4.part" "$RAW_BASE/videos/sample.mp4" ||
+    curl -fsSL -o "$VIDEO_DIR/sample.mp4.part" "$SAMPLE_FALLBACK_URL" ||
+    { rm -f "$VIDEO_DIR/sample.mp4.part"; return 1; }
+  mv "$VIDEO_DIR/sample.mp4.part" "$VIDEO_DIR/sample.mp4"
+}
+
+validate_video() {  # 영상 파일을 ffmpeg으로 1초 디코딩해 봄
+  "$FFMPEG" -hide_banner -nostdin -v error -i "$1" -t 1 -f null - >/dev/null 2>&1
+}
+
+# ----------------------------------------------------------------------------
+# 송출 핵심 로직
+# ----------------------------------------------------------------------------
+STATUS_INTERVAL=5
+
+progress_parser() {  # ffmpeg -progress 출력(key=value)을 읽어서 상태 로그로 출력
+  local k v fps="" bitrate="" out_time="" speed="" drop="0" frame="" last=-999 connected=0 t
+  while IFS='=' read -r k v; do
+    case "$k" in
+      frame) frame="$v" ;;
+      fps) fps="$v" ;;
+      bitrate) bitrate="$(printf '%s' "$v" | tr -d ' ')" ;;
+      out_time) out_time="${v%.*}"; out_time="${out_time#-}" ;;
+      speed) speed="$(printf '%s' "$v" | tr -d ' ')" ;;
+      drop_frames) drop="$v" ;;
+      progress)
+        if [ "$connected" = 0 ]; then
+          connected=1
+          log "${C_GRN}✔ RTMP 서버 연결 성공 - 송출을 시작했습니다${C_0}"
+          printf 'state=live\nsince=%s\n' "$(date +%s)" > "$STATE_FILE"
+        fi
+        if [ $((SECONDS - last)) -ge "$STATUS_INTERVAL" ] || [ "$v" = "end" ]; then
+          last=$SECONDS
+          t="● LIVE | 송출시간 ${out_time:-00:00:00} | frame ${frame:-0} | fps ${fps:-0} | ${bitrate:-N/A} | speed ${speed:-N/A} | drop ${drop}"
+          log "${C_RED}${t%% |*}${C_0} |${t#*|}"
+          printf 'state=live\nlast=[%s] %s\n' "$(ts)" "$t" > "$STATE_FILE"
+        fi
+        ;;
+    esac
+  done
+}
+
+stderr_parser() {  # ffmpeg 경고/에러 메시지에 시간 붙여 출력 (+ 흔한 에러 힌트)
+  local line hinted=0
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    log "${C_YEL}[ffmpeg]${C_0} $line"
+    case "$line" in
+      *"Connection refused"*) [ "$hinted" = 1 ] || log "${C_YEL}  ↳ 힌트: RTMP 서버 주소/포트(기본 1935)가 맞는지, 서버가 실행 중인지 확인하세요.${C_0}"; hinted=1 ;;
+      *"timed out"*|*"Operation timed out"*) [ "$hinted" = 1 ] || log "${C_YEL}  ↳ 힌트: 서버에 접속할 수 없습니다. 방화벽/VPN/네트워크를 확인하세요.${C_0}"; hinted=1 ;;
+      *"Failed to resolve"*|*"Name or service not known"*|*"nodename nor servname"*) [ "$hinted" = 1 ] || log "${C_YEL}  ↳ 힌트: 서버 도메인을 찾을 수 없습니다. URL 철자를 확인하세요.${C_0}"; hinted=1 ;;
+      *"Server error"*|*"Publish"*|*"Input/output error"*|*"Broken pipe"*|*"Connection reset"*) [ "$hinted" = 1 ] || log "${C_YEL}  ↳ 힌트: 서버가 송출을 거부/종료했습니다. 앱 이름(/live 등)과 스트림 키, 서버 상태를 확인하세요.${C_0}"; hinted=1 ;;
+    esac
+  done
+}
+
+build_ffmpeg_args() {
+  FF_ARGS=(-hide_banner -nostdin -loglevel warning -re)
+  [ "$OPT_LOOP" = 1 ] && FF_ARGS+=(-stream_loop -1)
+  FF_ARGS+=(-i "$OPT_VIDEO")
+  if [ "$ENCODE_MODE" = copy ]; then
+    FF_ARGS+=(-c copy)
+  else
+    local vf=""
+    [ -n "$OPT_SCALE" ] && vf="scale=${OPT_SCALE/x/:}"
+    if [ "$OPT_CLOCK" = 1 ]; then
+      local dt="drawtext=text='%{localtime\\:%T}':x=40:y=40:fontsize=h/20:fontcolor=white:box=1:boxcolor=black@0.6:boxborderw=16"
+      if [ -n "$vf" ]; then vf="$vf,$dt"; else vf="$dt"; fi
+    fi
+    [ -n "$vf" ] && FF_ARGS+=(-vf "$vf")
+    FF_ARGS+=(-c:v libx264 -preset veryfast -tune zerolatency -pix_fmt yuv420p
+              -b:v "$OPT_BITRATE" -maxrate "$OPT_BITRATE" -bufsize "$OPT_BUFSIZE"
+              -force_key_frames "expr:gte(t,n_forced*2)"
+              -c:a aac -b:a 128k -ar 44100 -ac 2)
+  fi
+  FF_ARGS+=(-f flv -flvflags no_duration_filesize -progress pipe:1 -nostats "$OPT_URL")
+}
+
+FFPID=""
+STOPPING=0
+on_stop_signal() {
+  STOPPING=1
+  [ -n "$FFPID" ] && kill -TERM "$FFPID" 2>/dev/null
+}
+
+run_broadcast() {  # 실제 송출 루프 (포그라운드/백그라운드 공통)
+  mkdir -p "$RUN_DIR" "$LOG_DIR"
+  PID_FILE="$RUN_DIR/$OPT_NAME.pid"
+  META_FILE="$RUN_DIR/$OPT_NAME.meta"
+  STATE_FILE="$RUN_DIR/$OPT_NAME.state"
+  FFPID_FILE="$RUN_DIR/$OPT_NAME.ffpid"
+  LOG_FILE="$LOG_DIR/$OPT_NAME.log"
+
+  echo $$ > "$PID_FILE"
+  {
+    echo "started=$(date +%s)"
+    echo "url=$(mask_url "$OPT_URL")"
+    echo "video=$OPT_VIDEO"
+    echo "loop=$OPT_LOOP"
+    echo "mode=$ENCODE_MODE"
+    echo "background=$OPT_BG"
+  } > "$META_FILE"
+  printf 'state=connecting\n' > "$STATE_FILE"
+
+  trap on_stop_signal TERM INT HUP
+
+  build_ffmpeg_args
+  log "=================================================================="
+  log "${C_B}rtmpcast v$VERSION 송출 준비${C_0}  (이름: $OPT_NAME, PID: $$)"
+  log "  RTMP  : $(mask_url "$OPT_URL")"
+  log "  영상  : $OPT_VIDEO ($([ "$OPT_LOOP" = 1 ] && echo '무한 반복' || echo '1회 재생'))"
+  if [ "$ENCODE_MODE" = copy ]; then
+    log "  인코딩: 원본 그대로 전송(copy, CPU 사용 거의 없음)"
+  else
+    log "  인코딩: H.264(libx264 veryfast) $OPT_BITRATE / AAC 128k, 키프레임 2초"
+  fi
+  log "  로그  : $LOG_FILE"
+  log "=================================================================="
+
+  local attempt=0 rc
+  while :; do
+    attempt=$((attempt + 1))
+    log "▶ RTMP 서버에 연결 중... (시도 #$attempt)"
+    printf 'state=connecting\n' > "$STATE_FILE"
+    "$FFMPEG" "${FF_ARGS[@]}" </dev/null 2> >(stderr_parser) > >(progress_parser) &
+    FFPID=$!
+    echo "$FFPID" > "$FFPID_FILE"
+    wait "$FFPID"; rc=$?
+    while kill -0 "$FFPID" 2>/dev/null; do wait "$FFPID"; rc=$?; done
+    FFPID=""
+    sleep 0.3  # 파서가 마지막 줄을 출력할 시간
+
+    if [ "$STOPPING" = 1 ]; then
+      log "■ 사용자 요청으로 송출을 종료했습니다."
+      break
+    fi
+    if [ "$rc" = 0 ] && [ "$OPT_LOOP" = 0 ]; then
+      log "■ 영상 재생이 끝나 송출을 종료했습니다."
+      break
+    fi
+    printf 'state=reconnecting\nlast=[%s] ffmpeg 종료 코드 %s\n' "$(ts)" "$rc" > "$STATE_FILE"
+    if [ "$OPT_RETRY" = 0 ]; then
+      log "${C_RED}✖ 송출이 중단되었습니다 (ffmpeg 종료 코드 $rc). --no-retry 옵션으로 재연결하지 않습니다.${C_0}"
+      break
+    fi
+    log "${C_YEL}✖ 송출이 끊겼습니다 (ffmpeg 종료 코드 $rc). 5초 후 재연결합니다... (중지: Ctrl+C 또는 rtmpcast stop)${C_0}"
+    sleep 5 &
+    wait $! 2>/dev/null
+    [ "$STOPPING" = 1 ] && { log "■ 사용자 요청으로 송출을 종료했습니다."; break; }
+  done
+
+  rm -f "$PID_FILE" "$FFPID_FILE"
+  printf 'state=stopped\nlast=[%s] 송출 종료\n' "$(ts)" > "$STATE_FILE"
+}
+
+# ----------------------------------------------------------------------------
+# 명령: start
+# ----------------------------------------------------------------------------
+is_running() {  # is_running <name>
+  local pf="$RUN_DIR/$1.pid" pid
+  [ -f "$pf" ] || return 1
+  pid="$(cat "$pf" 2>/dev/null)"
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+cmd_start() {
+  OPT_URL=""; OPT_BG=0; OPT_NAME="default"; OPT_VIDEO=""; OPT_LOOP=1; OPT_RETRY=1
+  OPT_COPY=0; OPT_BITRATE="2500k"; OPT_SCALE=""; OPT_CLOCK=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -d|--bg|--background|--daemon) OPT_BG=1 ;;
+      -f|--file|--video) shift; OPT_VIDEO="$1" ;;
+      -n|--name) shift; OPT_NAME="$1" ;;
+      -b|--bitrate) shift; OPT_BITRATE="$1" ;;
+      -s|--scale) shift; OPT_SCALE="$1" ;;
+      --once|--no-loop) OPT_LOOP=0 ;;
+      --no-retry) OPT_RETRY=0 ;;
+      --copy) OPT_COPY=1 ;;
+      --clock) OPT_CLOCK=1 ;;
+      -h|--help) usage; exit 0 ;;
+      rtmp://*|rtmps://*) OPT_URL="$1" ;;
+      *) die "알 수 없는 옵션/인자: $1  (rtmpcast help 참고)" ;;
+    esac
+    shift
+  done
+
+  [ -n "$OPT_URL" ] || die "RTMP URL을 입력하세요. 예) rtmpcast start rtmp://서버주소/live/스트림키"
+  case "$OPT_NAME" in *[!A-Za-z0-9_.-]*|"") die "이름(-n)은 영문/숫자/_.- 만 사용할 수 있습니다." ;; esac
+
+  ensure_deps 1
+  if [ -z "$OPT_VIDEO" ]; then
+    ensure_sample_video || true
+    OPT_VIDEO="$(default_video)"
+  fi
+  [ -f "$OPT_VIDEO" ] || die "영상 파일이 없습니다: $OPT_VIDEO"
+  case "$OPT_VIDEO" in /*) ;; *) OPT_VIDEO="$(cd "$(dirname "$OPT_VIDEO")" && pwd)/$(basename "$OPT_VIDEO")" ;; esac
+
+  # 인코딩 모드 결정
+  if [ "$OPT_COPY" = 1 ]; then
+    ENCODE_MODE=copy
+  elif has_encoder libx264; then
+    ENCODE_MODE=encode
+  else
+    warn "이 ffmpeg에는 libx264 인코더가 없어 원본 그대로 전송(copy) 모드로 송출합니다."
+    ENCODE_MODE=copy
+  fi
+  if [ "$ENCODE_MODE" = copy ] && { [ "$OPT_CLOCK" = 1 ] || [ -n "$OPT_SCALE" ]; }; then
+    warn "copy 모드에서는 --clock / --scale 옵션이 무시됩니다."
+    OPT_CLOCK=0; OPT_SCALE=""
+  fi
+  if [ "$OPT_CLOCK" = 1 ] && ! has_filter drawtext; then
+    warn "이 ffmpeg에는 drawtext 필터가 없어 --clock 옵션을 무시합니다."
+    OPT_CLOCK=0
+  fi
+  # bufsize = bitrate * 2
+  local num="${OPT_BITRATE%[kKmM]}" unit="${OPT_BITRATE#"${OPT_BITRATE%[kKmM]}"}"
+  case "$num" in ''|*[!0-9]*) die "비트레이트 형식이 잘못되었습니다: $OPT_BITRATE (예: 2500k, 4M)" ;; esac
+  OPT_BUFSIZE="$((num * 2))${unit:-k}"
+
+  mkdir -p "$RUN_DIR" "$LOG_DIR"
+  if is_running "$OPT_NAME"; then
+    die "'$OPT_NAME' 송출이 이미 실행 중입니다. (rtmpcast status / rtmpcast stop$( [ "$OPT_NAME" != default ] && echo " -n $OPT_NAME"))  동시에 여러 개 송출하려면 -n 이름 옵션을 사용하세요."
+  fi
+
+  if [ "$OPT_BG" = 1 ]; then
+    local log="$LOG_DIR/$OPT_NAME.log" pid i st
+    printf '\n' >> "$log"
+    RTB_HOME="$RTB_HOME" nohup "$SELF" _run "$OPT_URL" "$OPT_NAME" "$OPT_VIDEO" "$OPT_LOOP" "$OPT_RETRY" \
+      "$ENCODE_MODE" "$OPT_BITRATE" "$OPT_BUFSIZE" "$OPT_SCALE" "$OPT_CLOCK" >> "$log" 2>&1 </dev/null &
+    pid=$!
+    info "백그라운드 송출을 시작합니다... (PID $pid)"
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
+      sleep 0.5
+      st="$(meta_get "$RUN_DIR/$OPT_NAME.state" state)"
+      [ "$st" = live ] && break
+      kill -0 "$pid" 2>/dev/null || break
+    done
+    echo
+    if [ "$st" = live ]; then
+      ok "${C_GRN}송출 중입니다!${C_0}  $(mask_url "$OPT_URL")"
+    elif kill -0 "$pid" 2>/dev/null; then
+      warn "아직 서버에 연결되지 않았습니다 (자동 재연결 중). 로그를 확인하세요."
+    else
+      warn "송출 프로세스가 종료되었습니다. 로그를 확인하세요."
+    fi
+    local nopt=""; [ "$OPT_NAME" != default ] && nopt=" -n $OPT_NAME"
+    echo
+    echo "  상태 확인 :  rtmpcast status$nopt"
+    echo "  로그 보기 :  rtmpcast logs$nopt -f     (Ctrl+C로 로그 보기만 종료)"
+    echo "  송출 종료 :  rtmpcast stop$nopt"
+    echo
+    echo "  ${C_DIM}최근 로그:${C_0}"
+    tail -n 6 "$log" | sed 's/^/    /'
+  else
+    LOG_TEE=1
+    printf '\n' >> "$LOG_DIR/$OPT_NAME.log"
+    echo "${C_DIM}(포그라운드 실행 중 - Ctrl+C 로 송출 종료. 백그라운드 실행은 -d 옵션)${C_0}"
+    run_broadcast
+  fi
+}
+
+cmd_internal_run() {  # 백그라운드용 내부 명령
+  OPT_URL="$1"; OPT_NAME="$2"; OPT_VIDEO="$3"; OPT_LOOP="$4"; OPT_RETRY="$5"
+  ENCODE_MODE="$6"; OPT_BITRATE="$7"; OPT_BUFSIZE="$8"; OPT_SCALE="$9"; OPT_CLOCK="${10}"; OPT_BG=1
+  C_RED=""; C_GRN=""; C_YEL=""; C_BLU=""; C_DIM=""; C_B=""; C_0=""
+  find_ffmpeg || { log "✖ ffmpeg을 찾을 수 없습니다."; exit 1; }
+  LOG_TEE=0
+  run_broadcast
+}
+
+# ----------------------------------------------------------------------------
+# 명령: stop / status / logs
+# ----------------------------------------------------------------------------
+list_names() {
+  local f
+  for f in "$RUN_DIR"/*.meta; do
+    [ -f "$f" ] || continue
+    basename "$f" .meta
+  done
+}
+
+stop_one() {
+  local name="$1" pid ffpid i
+  if ! is_running "$name"; then
+    rm -f "$RUN_DIR/$name.pid" "$RUN_DIR/$name.ffpid"
+    info "'$name' 송출은 실행 중이 아닙니다."
+    return 0
+  fi
+  pid="$(cat "$RUN_DIR/$name.pid")"
+  ffpid="$(cat "$RUN_DIR/$name.ffpid" 2>/dev/null)"
+  info "'$name' 송출 종료 중... (PID $pid)"
+  kill -TERM "$pid" 2>/dev/null
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.5
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -KILL "$pid" 2>/dev/null
+    [ -n "$ffpid" ] && kill -KILL "$ffpid" 2>/dev/null
+  fi
+  rm -f "$RUN_DIR/$name.pid" "$RUN_DIR/$name.ffpid"
+  ok "'$name' 송출을 종료했습니다."
+}
+
+cmd_stop() {
+  local name="default" all=0 n found=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -n|--name) shift; name="$1" ;;
+      -a|--all) all=1 ;;
+      *) name="$1" ;;
+    esac
+    shift
+  done
+  if [ "$all" = 1 ]; then
+    for n in $(list_names); do
+      if is_running "$n"; then stop_one "$n"; found=1; fi
+    done
+    [ "$found" = 1 ] || info "실행 중인 송출이 없습니다."
+  else
+    stop_one "$name"
+  fi
+}
+
+status_one() {
+  local name="$1" meta="$RUN_DIR/$1.meta" state="$RUN_DIR/$1.state" pid started up st last
+  st="$(meta_get "$state" state)"
+  last="$(meta_get "$state" last)"
+  if is_running "$name"; then
+    pid="$(cat "$RUN_DIR/$name.pid")"
+    started="$(meta_get "$meta" started)"
+    up="$(fmt_duration $(( $(date +%s) - ${started:-$(date +%s)} )))"
+    case "$st" in
+      live) printf '%s\n' "${C_B}[$name]${C_0} ${C_RED}● 송출 중${C_0}  (PID $pid, 실행시간 $up)" ;;
+      reconnecting) printf '%s\n' "${C_B}[$name]${C_0} ${C_YEL}↻ 재연결 대기 중${C_0}  (PID $pid, 실행시간 $up)" ;;
+      *) printf '%s\n' "${C_B}[$name]${C_0} ${C_YEL}… 서버 연결 중${C_0}  (PID $pid, 실행시간 $up)" ;;
+    esac
+  else
+    printf '%s\n' "${C_B}[$name]${C_0} ${C_DIM}■ 중지됨${C_0}"
+  fi
+  echo "    RTMP  : $(meta_get "$meta" url)"
+  echo "    영상  : $(meta_get "$meta" video) ($( [ "$(meta_get "$meta" loop)" = 1 ] && echo 무한반복 || echo 1회 ), $(meta_get "$meta" mode))"
+  [ -n "$last" ] && echo "    최근  : $last"
+  echo "    로그  : $LOG_DIR/$name.log"
+}
+
+cmd_status() {
+  local name="" n any=0
+  while [ $# -gt 0 ]; do
+    case "$1" in -n|--name) shift; name="$1" ;; *) name="$1" ;; esac
+    shift
+  done
+  if [ -n "$name" ]; then
+    [ -f "$RUN_DIR/$name.meta" ] || { info "'$name' 송출 기록이 없습니다."; return 0; }
+    status_one "$name"; return 0
+  fi
+  for n in $(list_names); do any=1; status_one "$n"; echo; done
+  [ "$any" = 1 ] || info "송출 기록이 없습니다. 시작: rtmpcast start rtmp://서버/live/키"
+}
+
+cmd_logs() {
+  local name="default" follow=0 lines=50
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -n|--name) shift; name="$1" ;;
+      -f|--follow) follow=1 ;;
+      -l|--lines) shift; lines="$1" ;;
+      *) name="$1" ;;
+    esac
+    shift
+  done
+  local f="$LOG_DIR/$name.log"
+  [ -f "$f" ] || die "로그 파일이 없습니다: $f"
+  if [ "$follow" = 1 ]; then
+    echo "${C_DIM}== $f (Ctrl+C로 로그 보기 종료, 송출은 계속됩니다) ==${C_0}"
+    tail -n "$lines" -f "$f"
+  else
+    tail -n "$lines" "$f"
+  fi
+}
+
+# ----------------------------------------------------------------------------
+# 명령: set-video / videos
+# ----------------------------------------------------------------------------
+cmd_set_video() {
+  local src="$1" dest name
+  [ -n "$src" ] || die "사용법: rtmpcast set-video <파일경로|http(s) URL|default>"
+  ensure_deps 1
+  mkdir -p "$VIDEO_DIR"
+  if [ "$src" = default ] || [ "$src" = sample ]; then
+    ensure_sample_video
+    dest="$VIDEO_DIR/sample.mp4"
+  else
+    case "$src" in
+      http://*|https://*)
+        name="$(basename "${src%%\?*}")"
+        case "$name" in *.*) ;; *) name="video-$(date +%Y%m%d%H%M%S).mp4" ;; esac
+        dest="$VIDEO_DIR/$name"
+        info "영상 다운로드 중: $src"
+        curl -fL --progress-bar -o "$dest.part" "$src" || { rm -f "$dest.part"; die "다운로드 실패: $src"; }
+        mv "$dest.part" "$dest"
+        ;;
+      *)
+        [ -f "$src" ] || die "파일이 없습니다: $src"
+        dest="$VIDEO_DIR/$(basename "$src")"
+        if [ "$(cd "$(dirname "$src")" && pwd)/$(basename "$src")" != "$dest" ]; then
+          cp "$src" "$dest" || die "복사 실패: $src"
+        fi
+        ;;
+    esac
+  fi
+  validate_video "$dest" || die "ffmpeg이 읽을 수 없는 영상입니다: $dest"
+  printf 'VIDEO=%s\n' "$dest" > "$CONFIG_FILE"
+  ok "기본 송출 영상이 변경되었습니다: $dest"
+  echo "  (실행 중인 송출에는 적용되지 않습니다. rtmpcast stop 후 다시 start 하세요.)"
+}
+
+cmd_videos() {
+  local cur f
+  cur="$(default_video)"
+  echo "영상 폴더: $VIDEO_DIR"
+  for f in "$VIDEO_DIR"/*; do
+    [ -f "$f" ] || continue
+    if [ "$f" = "$cur" ]; then echo "  * $(basename "$f")   ${C_GRN}(기본)${C_0}"; else echo "    $(basename "$f")"; fi
+  done
+}
+
+# ----------------------------------------------------------------------------
+# 명령: doctor / install-deps / update / uninstall
+# ----------------------------------------------------------------------------
+cmd_doctor() {
+  echo "rtmpcast v$VERSION"
+  echo "  OS        : $(uname -s) $(uname -m)"
+  echo "  설치 경로 : $RTB_HOME"
+  if find_ffmpeg; then
+    echo "  ffmpeg    : ${C_GRN}OK${C_0} $FFMPEG ($("$FFMPEG" -version 2>/dev/null | head -n1 | awk '{print $3}'))"
+    if has_encoder libx264; then echo "  libx264   : ${C_GRN}OK${C_0} (재인코딩 송출)"; else echo "  libx264   : ${C_YEL}없음${C_0} (copy 모드로 송출)"; fi
+    if has_filter drawtext; then echo "  drawtext  : ${C_GRN}OK${C_0} (--clock 사용 가능)"; else echo "  drawtext  : ${C_YEL}없음${C_0} (--clock 사용 불가)"; fi
+  else
+    echo "  ffmpeg    : ${C_RED}없음${C_0} → rtmpcast install-deps"
+  fi
+  if command -v curl >/dev/null 2>&1; then echo "  curl      : ${C_GRN}OK${C_0}"; else echo "  curl      : ${C_YEL}없음${C_0}"; fi
+  echo "  기본 영상 : $(default_video) $([ -f "$(default_video)" ] && echo "${C_GRN}OK${C_0}" || echo "${C_RED}없음${C_0}")"
+}
+
+cmd_update() {
+  command -v curl >/dev/null 2>&1 || die "curl이 필요합니다."
+  if [ -d "$SELF_DIR/.git" ]; then
+    info "git 저장소에서 실행 중입니다. git pull 로 업데이트합니다."
+    (cd "$SELF_DIR" && git pull --ff-only) || die "git pull 실패"
+    ok "업데이트 완료"; return 0
+  fi
+  info "최신 rtmpcast 다운로드 중..."
+  curl -fsSL -o "$SELF.new" "$RAW_BASE/rtmpcast" || { rm -f "$SELF.new"; die "다운로드 실패"; }
+  chmod +x "$SELF.new" && mv "$SELF.new" "$SELF"
+  ok "업데이트 완료: $("$SELF" version)"
+}
+
+cmd_uninstall() {
+  local yes=0
+  [ "$1" = "-y" ] || [ "$1" = "--yes" ] && yes=1
+  if [ "$yes" != 1 ]; then
+    printf '%s' "$RTB_HOME 및 rtmpcast 명령을 삭제할까요? [y/N] "
+    local a; read -r a </dev/tty || a=""
+    case "$a" in y|Y|yes) ;; *) echo "취소했습니다."; return 0 ;; esac
+  fi
+  cmd_stop --all >/dev/null 2>&1
+  [ -L "$HOME/.local/bin/rtmpcast" ] && rm -f "$HOME/.local/bin/rtmpcast"
+  local rc
+  for rc in "$HOME/.bashrc" "$HOME/.zshrc" "$HOME/.profile" "$HOME/.bash_profile"; do
+    [ -f "$rc" ] && grep -q '# rtmpcast PATH' "$rc" && { grep -v '# rtmpcast PATH' "$rc" > "$rc.rtb.tmp" && cat "$rc.rtb.tmp" > "$rc"; rm -f "$rc.rtb.tmp"; }
+  done
+  if [ -d "$SELF_DIR/.git" ]; then
+    rm -rf "$RUN_DIR" "$LOG_DIR" "$CONFIG_FILE" "$LOCAL_BIN_DIR"
+    ok "실행 기록/로그를 삭제했습니다. (git 저장소 폴더는 직접 삭제하세요: $SELF_DIR)"
+  else
+    rm -rf "$RTB_HOME"
+    ok "삭제 완료. (ffmpeg은 다른 프로그램도 사용할 수 있어 그대로 둡니다)"
+  fi
+}
+
+usage() {
+  cat <<EOF
+${C_B}rtmpcast v$VERSION${C_0} - ffmpeg 하나로 RTMP 테스트 방송 송출
+
+${C_B}송출${C_0}
+  rtmpcast start <rtmp_url> [옵션]     송출 시작 (기본: 포그라운드, Ctrl+C로 종료)
+    -d, --bg               백그라운드로 실행
+    -f, --file <영상>      이번 송출에만 사용할 영상 파일
+    -n, --name <이름>      송출 이름 (여러 개 동시 송출 시 구분용, 기본: default)
+    -b, --bitrate <값>     영상 비트레이트 (기본: 2500k)
+    -s, --scale <WxH>      해상도 변경 (예: 720x1280, 1280x720)
+        --clock            화면에 현재 시각 표시 (지연시간 측정용)
+        --copy             재인코딩 없이 원본 그대로 전송 (CPU 절약)
+        --once             반복 없이 영상 1회만 재생 후 종료
+        --no-retry         끊겼을 때 자동 재연결 안 함
+
+${C_B}관리${C_0}
+  rtmpcast status [-n 이름]            송출 상태 보기
+  rtmpcast logs [-n 이름] [-f] [-l N]  로그 보기 (-f: 실시간)
+  rtmpcast stop [-n 이름] [--all]      송출 종료
+
+${C_B}영상${C_0}
+  rtmpcast set-video <파일|URL>        기본 송출 영상 변경
+  rtmpcast set-video default           샘플 영상으로 되돌리기
+  rtmpcast videos                      영상 목록
+
+${C_B}기타${C_0}
+  rtmpcast doctor                      환경/의존성 점검
+  rtmpcast install-deps                ffmpeg 등 의존성 설치
+  rtmpcast update                      최신 버전으로 업데이트
+  rtmpcast uninstall                   삭제
+
+${C_B}예시${C_0}
+  rtmpcast start rtmp://localhost/live/test
+  rtmpcast start rtmp://localhost/live/test -d
+  rtmpcast start rtmp://localhost/live/test2 -d -n second -f ~/Movies/my.mp4
+EOF
+}
+
+# ----------------------------------------------------------------------------
+main() {
+  local cmd="$1"
+  [ $# -gt 0 ] && shift
+  case "$cmd" in
+    start|run) cmd_start "$@" ;;
+    rtmp://*|rtmps://*) cmd_start "$cmd" "$@" ;;
+    _run) cmd_internal_run "$@" ;;
+    stop|kill) cmd_stop "$@" ;;
+    status|st|ps) cmd_status "$@" ;;
+    logs|log) cmd_logs "$@" ;;
+    set-video|video) cmd_set_video "$@" ;;
+    videos) cmd_videos ;;
+    doctor|check) cmd_doctor ;;
+    install-deps|deps) ensure_deps 0 ;;
+    update|upgrade) cmd_update ;;
+    uninstall) cmd_uninstall "$@" ;;
+    version|-v|--version) echo "rtmpcast v$VERSION" ;;
+    ""|help|-h|--help) usage ;;
+    *) die "알 수 없는 명령: $cmd  (rtmpcast help 참고)" ;;
+  esac
+}
+
+main "$@"
